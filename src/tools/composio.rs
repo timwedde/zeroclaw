@@ -113,15 +113,58 @@ impl ComposioTool {
         params: serde_json::Value,
         entity_id: Option<&str>,
         connected_account_ref: Option<&str>,
+        app_name_hint: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
-        let tool_slug = normalize_tool_slug(action_name);
+        let raw_action_name = action_name.trim().to_string();
+        if raw_action_name.is_empty() {
+            anyhow::bail!("Missing action/tool identifier for execute");
+        }
+        let normalized_connected_account_ref = connected_account_ref
+            .and_then(|candidate| {
+                let trimmed = candidate.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            })
+            .map(ToString::to_string);
+        let inferred_hint = app_name_hint
+            .map(str::trim)
+            .filter(|hint| !hint.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| infer_toolkit_hint_from_tool_slug(action_name));
+        let resolved_connected_account_id =
+            if let Some(account_id) = normalized_connected_account_ref {
+                Some(account_id)
+            } else if let Some(entity_id) = entity_id {
+                match self
+                    .resolve_connected_account_id_v3(entity_id, inferred_hint.as_deref())
+                    .await
+                {
+                    Ok(account_id) => account_id,
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
 
         match self
-            .execute_action_v3(&tool_slug, params.clone(), entity_id, connected_account_ref)
+            .execute_action_v3(
+                raw_action_name.as_str(),
+                params.clone(),
+                entity_id,
+                resolved_connected_account_id.as_deref(),
+            )
             .await
         {
             Ok(result) => Ok(result),
-            Err(v3_err) => match self.execute_action_v2(action_name, params, entity_id).await {
+            Err(v3_err) => match self
+                .execute_action_v2(
+                    action_name,
+                    params,
+                    entity_id,
+                    resolved_connected_account_id.as_deref(),
+                    inferred_hint.as_deref(),
+                )
+                .await
+            {
                 Ok(result) => Ok(result),
                 Err(v2_err) => anyhow::bail!(
                     "Composio execute failed on v3 ({v3_err}) and v2 fallback ({v2_err})"
@@ -131,12 +174,12 @@ impl ComposioTool {
     }
 
     fn build_execute_action_v3_request(
-        tool_slug: &str,
+        execute_target: &str,
         params: serde_json::Value,
         entity_id: Option<&str>,
         connected_account_ref: Option<&str>,
     ) -> (String, serde_json::Value) {
-        let url = format!("{COMPOSIO_API_BASE_V3}/tools/{tool_slug}/execute");
+        let url = format!("{COMPOSIO_API_BASE_V3}/tools/execute/{execute_target}");
         let account_ref = connected_account_ref.and_then(|candidate| {
             let trimmed_candidate = candidate.trim();
             (!trimmed_candidate.is_empty()).then_some(trimmed_candidate)
@@ -158,13 +201,13 @@ impl ComposioTool {
 
     async fn execute_action_v3(
         &self,
-        tool_slug: &str,
+        action_name: &str,
         params: serde_json::Value,
         entity_id: Option<&str>,
         connected_account_ref: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
         let (url, body) = Self::build_execute_action_v3_request(
-            tool_slug,
+            action_name.trim(),
             params,
             entity_id,
             connected_account_ref,
@@ -195,6 +238,8 @@ impl ComposioTool {
         action_name: &str,
         params: serde_json::Value,
         entity_id: Option<&str>,
+        connected_account_ref: Option<&str>,
+        app_name_hint: Option<&str>,
     ) -> anyhow::Result<serde_json::Value> {
         let url = format!("{COMPOSIO_API_BASE_V2}/actions/{action_name}/execute");
 
@@ -204,6 +249,15 @@ impl ComposioTool {
 
         if let Some(entity) = entity_id {
             body["entityId"] = json!(entity);
+        }
+        if let Some(account_ref) = connected_account_ref
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            body["connectedAccountId"] = json!(account_ref);
+        }
+        if let Some(app_name) = app_name_hint.map(str::trim).filter(|v| !v.is_empty()) {
+            body["appName"] = json!(app_name);
         }
 
         let resp = self
@@ -372,6 +426,38 @@ impl ComposioTool {
 
         Ok(preferred.id.clone())
     }
+
+    async fn resolve_connected_account_id_v3(
+        &self,
+        entity_id: &str,
+        app_name_hint: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let url = format!("{COMPOSIO_API_BASE_V3}/connected_accounts");
+        let mut req = self.client.get(&url).header("x-api-key", &self.api_key);
+
+        req = req.query(&[
+            ("limit", "100"),
+            ("user_id", entity_id),
+            ("user_ids", entity_id),
+            ("status", "ACTIVE"),
+            ("statuses", "ACTIVE"),
+        ]);
+
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            let err = response_error(resp).await;
+            anyhow::bail!("Composio v3 connected account lookup failed: {err}");
+        }
+
+        let body: ComposioConnectedAccountsResponse = resp
+            .json()
+            .await
+            .context("Failed to decode Composio v3 connected accounts response")?;
+        Ok(select_connected_account_id(
+            &body.into_items(),
+            app_name_hint,
+        ))
+    }
 }
 
 #[async_trait]
@@ -494,7 +580,13 @@ impl Tool for ComposioTool {
                     args.get("connected_account_id").and_then(|v| v.as_str());
 
                 match self
-                    .execute_action(action_name, params, Some(entity_id), connected_account_ref)
+                    .execute_action(
+                        action_name,
+                        params,
+                        Some(entity_id),
+                        connected_account_ref,
+                        args.get("app").and_then(|v| v.as_str()),
+                    )
                     .await
                 {
                     Ok(result) => {
@@ -565,6 +657,55 @@ fn normalize_entity_id(entity_id: &str) -> String {
 
 fn normalize_tool_slug(action_name: &str) -> String {
     action_name.trim().replace('_', "-").to_ascii_lowercase()
+}
+
+fn infer_toolkit_hint_from_tool_slug(tool_slug: &str) -> Option<String> {
+    tool_slug
+        .split(['-', '_'])
+        .next()
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .map(ToString::to_string)
+}
+
+fn select_connected_account_id(
+    accounts: &[ComposioConnectedAccount],
+    app_name_hint: Option<&str>,
+) -> Option<String> {
+    let active_accounts: Vec<&ComposioConnectedAccount> =
+        accounts.iter().filter(|item| item.is_active()).collect();
+    if active_accounts.is_empty() {
+        return None;
+    }
+
+    let normalized_hint = app_name_hint
+        .map(str::trim)
+        .filter(|hint| !hint.is_empty())
+        .map(|hint| hint.to_ascii_lowercase());
+
+    if let Some(hint) = normalized_hint {
+        let matching: Vec<&ComposioConnectedAccount> = active_accounts
+            .iter()
+            .copied()
+            .filter(|item| item.matches_app_hint(hint.as_str()))
+            .collect();
+        if matching.len() == 1 {
+            return Some(matching[0].id.clone());
+        }
+        if matching.len() > 1 {
+            return matching.first().map(|item| item.id.clone());
+        }
+        if active_accounts.len() == 1 {
+            return Some(active_accounts[0].id.clone());
+        }
+        return None;
+    }
+
+    if active_accounts.len() == 1 {
+        return Some(active_accounts[0].id.clone());
+    }
+
+    None
 }
 
 fn map_v3_tools_to_actions(items: Vec<ComposioV3Tool>) -> Vec<ComposioAction> {
@@ -694,6 +835,54 @@ struct ComposioToolkitRef {
     slug: Option<String>,
     #[serde(default)]
     name: Option<String>,
+}
+
+impl ComposioToolkitRef {
+    fn slug_or_name(&self) -> Option<&str> {
+        self.slug.as_deref().or(self.name.as_deref())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ComposioConnectedAccountsResponse {
+    #[serde(default)]
+    items: Vec<ComposioConnectedAccount>,
+}
+
+impl ComposioConnectedAccountsResponse {
+    fn into_items(self) -> Vec<ComposioConnectedAccount> {
+        self.items
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ComposioConnectedAccount {
+    id: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(rename = "appName", default)]
+    app_name: Option<String>,
+    #[serde(default)]
+    toolkit: Option<ComposioToolkitRef>,
+}
+
+impl ComposioConnectedAccount {
+    fn is_active(&self) -> bool {
+        self.status
+            .as_deref()
+            .is_none_or(|status| status.eq_ignore_ascii_case("active"))
+    }
+
+    fn matches_app_hint(&self, app_name_hint: &str) -> bool {
+        self.app_name
+            .as_deref()
+            .is_some_and(|app_name| app_name.eq_ignore_ascii_case(app_name_hint))
+            || self
+                .toolkit
+                .as_ref()
+                .and_then(ComposioToolkitRef::slug_or_name)
+                .is_some_and(|toolkit| toolkit.eq_ignore_ascii_case(app_name_hint))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1005,7 +1194,7 @@ mod tests {
 
         assert_eq!(
             url,
-            "https://backend.composio.dev/api/v3/tools/gmail-send-email/execute"
+            "https://backend.composio.dev/api/v3/tools/execute/gmail-send-email"
         );
         assert_eq!(body["arguments"]["to"], json!("test@example.com"));
         assert_eq!(body["user_id"], json!("workspace-user"));
@@ -1023,10 +1212,79 @@ mod tests {
 
         assert_eq!(
             url,
-            "https://backend.composio.dev/api/v3/tools/github-list-repos/execute"
+            "https://backend.composio.dev/api/v3/tools/execute/github-list-repos"
         );
         assert_eq!(body["arguments"], json!({}));
         assert!(body.get("connected_account_id").is_none());
         assert!(body.get("user_id").is_none());
+    }
+
+    #[test]
+    fn infer_toolkit_hint_from_tool_slug_uses_first_segment() {
+        assert_eq!(
+            infer_toolkit_hint_from_tool_slug("gmail-send-email").as_deref(),
+            Some("gmail")
+        );
+        assert_eq!(infer_toolkit_hint_from_tool_slug("").as_deref(), None);
+    }
+
+    #[test]
+    fn select_connected_account_id_prefers_matching_app_hint() {
+        let accounts = vec![
+            ComposioConnectedAccount {
+                id: "acc-1".into(),
+                status: Some("ACTIVE".into()),
+                app_name: Some("github".into()),
+                toolkit: None,
+            },
+            ComposioConnectedAccount {
+                id: "acc-2".into(),
+                status: Some("ACTIVE".into()),
+                app_name: Some("gmail".into()),
+                toolkit: None,
+            },
+        ];
+
+        assert_eq!(
+            select_connected_account_id(&accounts, Some("gmail")).as_deref(),
+            Some("acc-2")
+        );
+    }
+
+    #[test]
+    fn select_connected_account_id_requires_unambiguous_without_hint() {
+        let accounts = vec![
+            ComposioConnectedAccount {
+                id: "acc-1".into(),
+                status: Some("ACTIVE".into()),
+                app_name: Some("github".into()),
+                toolkit: None,
+            },
+            ComposioConnectedAccount {
+                id: "acc-2".into(),
+                status: Some("ACTIVE".into()),
+                app_name: Some("gmail".into()),
+                toolkit: None,
+            },
+        ];
+
+        assert!(select_connected_account_id(&accounts, None).is_none());
+    }
+
+    #[test]
+    fn connected_accounts_response_supports_nested_data_shape() {
+        let payload = r#"{
+            "items": [
+                {
+                    "id": "acc-1",
+                    "status": "ACTIVE",
+                    "appName": "gmail"
+                }
+            ]
+        }"#;
+        let response: ComposioConnectedAccountsResponse = serde_json::from_str(payload).unwrap();
+        let items = response.into_items();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].matches_app_hint("gmail"));
     }
 }
